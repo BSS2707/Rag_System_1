@@ -113,7 +113,7 @@ GROQ_BASE_URL = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1"
 NUM_CTX = env_int("OLLAMA_NUM_CTX", 2048)
 TEMPERATURE = env_float("TEMPERATURE", 0.2)
 
-MAX_UPLOAD_MB = env_int("MAX_UPLOAD_MB", 50)
+MAX_UPLOAD_MB = env_int("MAX_UPLOAD_MB", 10)
 CHUNK_SIZE = env_int("CHUNK_SIZE", 1000)
 CHUNK_OVERLAP = env_int("CHUNK_OVERLAP", 150)
 EMBED_BATCH = env_int("EMBED_BATCH", 16)
@@ -252,6 +252,7 @@ def serialize_doc(d: Dict[str, Any]) -> Dict[str, Any]:
         "status": d["status"],
         "progress": d["progress"],
         "message": d["message"],
+        "error": d["message"] if d["status"] == "failed" else None,
         "ocr_pages": d["ocr_pages"],
         "embedded": bool(d["embedded"]),
         "ready": d["status"] in ("ready", "partial"),
@@ -1178,11 +1179,9 @@ def extract_pdf_pages(doc_id: str, pdf_path: Path) -> Tuple[Optional[Dict[int, s
             raw_text = page.get_text("text") or ""
             # Clean whitespace
             cleaned = re.sub(r"[ \t]+", " ", raw_text).strip()
-            is_corrupt = is_corrupted_text(cleaned)
-
-            if (len(cleaned) < MIN_PAGE_CHARS or is_corrupt) and ocr_info["available"]:
+            if not cleaned and ocr_info["available"]:
                 ocr_txt = ocr_page(page)
-                if ocr_txt and (is_corrupt and not is_corrupted_text(ocr_txt) or len(ocr_txt) > len(cleaned)):
+                if ocr_txt:
                     cleaned = ocr_txt.strip()
                     ocr_count += 1
 
@@ -1202,7 +1201,10 @@ def index_document(doc_id: str, embed_only: bool = False) -> None:
     try:
         if not (embed_only and json_path.exists()):
             update_doc(doc_id, status="extracting", progress=5, message="Extracting text from PDF...")
-            pages, ocr_count = extract_pdf_pages(doc_id, pdf_path)
+            try:
+                pages, ocr_count = extract_pdf_pages(doc_id, pdf_path)
+            finally:
+                pdf_path.unlink(missing_ok=True)
             if pages is None:
                 return
 
@@ -2189,6 +2191,11 @@ def err(message: str, status: int = 400, code: str = "bad_request", **extra: Any
     return jsonify({"error": message, "code": code, **extra}), status
 
 
+@app.errorhandler(413)
+def upload_too_large(_error: Any):
+    return err(f"Upload exceeds the {MAX_UPLOAD_MB} MB limit.", 413, "file_too_large")
+
+
 @app.after_request
 def security_headers(resp):
     resp.headers["Cache-Control"] = "no-store, max-age=0"
@@ -2342,20 +2349,16 @@ def upload_pdf():
             # Validate header
             with open(tmp, "rb") as chk:
                 if chk.read(5) != b"%PDF-":
-                    tmp.unlink(missing_ok=True)
                     return err(f"'{filename}' is not a valid PDF file.", 400, "invalid_pdf")
 
             # Validate PyMuPDF readable
             try:
                 with fitz.open(str(tmp)) as doc:
                     if doc.needs_pass:
-                        tmp.unlink(missing_ok=True)
                         return err(f"'{filename}' is password protected.", 400, "encrypted_pdf")
                     if doc.page_count == 0:
-                        tmp.unlink(missing_ok=True)
                         return err(f"'{filename}' has 0 pages.", 400, "empty_pdf")
             except Exception:
-                tmp.unlink(missing_ok=True)
                 return err(f"'{filename}' is corrupted and could not be opened.", 400, "corrupted_pdf")
 
             digest = h.hexdigest()
@@ -2435,8 +2438,11 @@ def reindex_document(doc_id: str):
     d = get_doc(doc_id)
     if not d:
         return err("Document not found.", 404, "not_found")
+    json_path = TEXT_DIR / f"{doc_id}.json"
+    if not json_path.exists():
+        return err("Extracted text is unavailable; upload the PDF again to reindex it.", 410, "source_pdf_unavailable")
     update_doc(doc_id, status="queued", progress=0, message="Re-queued for indexing...")
-    JOBS.put({"doc_id": doc_id, "embed_only": False})
+    JOBS.put({"doc_id": doc_id, "embed_only": True})
     return jsonify(serialize_doc(get_doc(doc_id))), 202
 
 
