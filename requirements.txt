@@ -8,3 +8,5 @@ rapidocr-onnxruntime>=1.4.4
 # Optional OCR for scanned PDFs (requires Tesseract executable installed on the system)
 pytesseract>=0.3.10
 Pillow>=10.0.0
+groq
+ollama
