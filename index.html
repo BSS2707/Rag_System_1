@@ -1027,7 +1027,7 @@
 
           let statusIcon = "✓";
           let statusColor = "var(--success)";
-          if (doc.status === "extracting" || doc.status === "embedding" || doc.status === "queued") {
+          if (doc.status === "processing" || doc.status === "extracting" || doc.status === "embedding" || doc.status === "queued") {
             statusIcon = "⏳";
             statusColor = "var(--warning)";
           } else if (doc.status === "failed") {
@@ -1041,7 +1041,7 @@
               <div class="item-meta">
                 <span style="color:${statusColor}">${statusIcon} ${doc.status}</span> · ${doc.pages}p · ${(doc.size/1024).toFixed(0)}KB
               </div>
-              ${doc.status === "embedding" || doc.status === "extracting" ? `
+              ${doc.status === "processing" || doc.status === "embedding" || doc.status === "extracting" ? `
                 <div class="progress-bar-container">
                   <div class="progress-bar" style="width: ${doc.progress}%;"></div>
                 </div>
@@ -1058,7 +1058,7 @@
           `;
           list.appendChild(item);
 
-          if (doc.status === "extracting" || doc.status === "embedding" || doc.status === "queued") {
+          if (doc.status === "processing" || doc.status === "extracting" || doc.status === "embedding" || doc.status === "queued") {
             pollDocProgress(doc.id);
           }
         });

@@ -17,6 +17,7 @@ import re
 import sqlite3
 import sys
 import threading
+import traceback
 import uuid
 import webbrowser
 from collections import Counter
@@ -1169,12 +1170,24 @@ def extract_pdf_pages(doc_id: str, pdf_path: Path) -> Tuple[Optional[Dict[int, s
 
     with fitz.open(str(pdf_path)) as doc:
         total = doc.page_count
+        update_doc(
+            doc_id,
+            status="processing",
+            pages=0,
+            progress=5,
+            message=f"Processing page 0/{total}...",
+        )
         for i, page in enumerate(doc):
             if not get_doc(doc_id):
                 return None, 0
-            if i % 3 == 0:
-                prog = 5 + int(35 * i / max(total, 1))
-                update_doc(doc_id, progress=prog, message=f"Reading page {i + 1}/{total}...")
+            prog = 5 + int(35 * (i + 1) / max(total, 1))
+            update_doc(
+                doc_id,
+                status="processing",
+                pages=i + 1,
+                progress=prog,
+                message=f"Processing page {i + 1}/{total}...",
+            )
             
             raw_text = page.get_text("text") or ""
             # Clean whitespace
@@ -1200,7 +1213,7 @@ def index_document(doc_id: str, embed_only: bool = False) -> None:
 
     try:
         if not (embed_only and json_path.exists()):
-            update_doc(doc_id, status="extracting", progress=5, message="Extracting text from PDF...")
+            update_doc(doc_id, status="processing", progress=5, message="Extracting text from PDF...")
             try:
                 pages, ocr_count = extract_pdf_pages(doc_id, pdf_path)
             finally:
@@ -1274,7 +1287,7 @@ def index_document(doc_id: str, embed_only: bool = False) -> None:
         except OllamaError as e:
             update_doc(
                 doc_id,
-                status="partial",
+                status="failed",
                 progress=100,
                 embedded=0,
                 message=f"Text extracted, but embeddings failed: {e.message}. Keyword search will still function.",
@@ -1289,21 +1302,66 @@ def index_document(doc_id: str, embed_only: bool = False) -> None:
         update_doc(doc_id, status="ready", progress=100, embedded=1, message="Ready")
         log.info("Document %s indexed successfully: %d chunks, %d pages.", doc_id, len(texts), doc["pages"])
     except Exception as e:
-        log.exception("Indexing error for %s: %s", doc_id, e)
+        print(f"Indexing error for {doc_id}:\n{traceback.format_exc()}", file=sys.stdout, flush=True)
         update_doc(doc_id, status="failed", progress=100, message=f"Indexing error: {str(e)[:180]}")
 
 
 def indexer_worker():
     while True:
+        job = None
+        doc_id = None
         try:
             job = JOBS.get()
             if job is None:
                 break
+            doc_id = job.get("doc_id")
+            update_doc(
+                doc_id,
+                status="processing",
+                progress=1,
+                message="Processing started...",
+            )
             index_document(**job)
         except Exception as e:
-            log.exception("Indexer thread error: %s", e)
+            print(
+                f"Indexer worker failed for {doc_id or 'unknown document'}:\n{traceback.format_exc()}",
+                file=sys.stdout,
+                flush=True,
+            )
+            if doc_id:
+                try:
+                    update_doc(
+                        doc_id,
+                        status="failed",
+                        progress=100,
+                        message=f"Processing error: {str(e)[:180]}",
+                    )
+                except Exception:
+                    print(
+                        f"Could not update failed status for {doc_id}:\n{traceback.format_exc()}",
+                        file=sys.stdout,
+                        flush=True,
+                    )
         finally:
-            JOBS.task_done()
+            if job is not None:
+                try:
+                    if doc_id:
+                        document = get_doc(doc_id)
+                        if document:
+                            (UPLOAD_DIR / document["stored_name"]).unlink(missing_ok=True)
+                except Exception:
+                    print(
+                        f"Could not clean uploaded PDF for {doc_id or 'unknown document'}:\n{traceback.format_exc()}",
+                        file=sys.stdout,
+                        flush=True,
+                    )
+                finally:
+                    JOBS.task_done()
+
+
+def enqueue_index_job(doc_id: str, embed_only: bool = False) -> None:
+    update_doc(doc_id, status="processing", progress=1, message="Processing started...")
+    JOBS.put({"doc_id": doc_id, "embed_only": embed_only})
 
 
 # --------------------------------------------------------------------------- #
@@ -2368,8 +2426,7 @@ def upload_pdf():
                 tmp.unlink(missing_ok=True)
                 d = dict(row)
                 if d["status"] == "failed":
-                    update_doc(d["id"], status="queued", progress=0, message="Re-queued...")
-                    JOBS.put({"doc_id": d["id"]})
+                    enqueue_index_job(d["id"])
                     d = get_doc(d["id"])
                 results.append({**serialize_doc(d), "duplicate": True})
                 continue
@@ -2385,7 +2442,7 @@ def upload_pdf():
                     (doc_id, filename, stored_name, digest, size, "queued", 0, "Queued for indexing...", now_utc()),
                 )
 
-            JOBS.put({"doc_id": doc_id})
+            enqueue_index_job(doc_id)
             results.append({**serialize_doc(get_doc(doc_id)), "duplicate": False})
         finally:
             tmp.unlink(missing_ok=True)
@@ -2441,8 +2498,7 @@ def reindex_document(doc_id: str):
     json_path = TEXT_DIR / f"{doc_id}.json"
     if not json_path.exists():
         return err("Extracted text is unavailable; upload the PDF again to reindex it.", 410, "source_pdf_unavailable")
-    update_doc(doc_id, status="queued", progress=0, message="Re-queued for indexing...")
-    JOBS.put({"doc_id": doc_id, "embed_only": True})
+    enqueue_index_job(doc_id, embed_only=True)
     return jsonify(serialize_doc(get_doc(doc_id))), 202
 
 
@@ -2682,10 +2738,9 @@ def initialize_app():
         c.executescript(SCHEMA)
         c.execute("PRAGMA journal_mode=WAL")
         # Resume unfinished jobs if any
-        interrupted = c.execute("SELECT id FROM documents WHERE status IN ('queued', 'extracting', 'embedding')").fetchall()
+        interrupted = c.execute("SELECT id FROM documents WHERE status IN ('queued', 'processing', 'extracting', 'embedding')").fetchall()
     for row in interrupted:
-        update_doc(row["id"], status="queued", progress=0, message="Resumed after restart...")
-        JOBS.put({"doc_id": row["id"], "embed_only": False})
+        enqueue_index_job(row["id"], embed_only=False)
 
     worker_thread = threading.Thread(target=indexer_worker, daemon=True, name="pdf_indexer")
     worker_thread.start()
