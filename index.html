@@ -1025,12 +1025,15 @@
           const item = document.createElement("div");
           item.className = "doc-item";
 
-          let statusIcon = "✓";
-          let statusColor = "var(--success)";
-          if (doc.status === "processing" || doc.status === "extracting" || doc.status === "embedding" || doc.status === "queued") {
+          let statusIcon = "…";
+          let statusColor = "var(--text-muted)";
+          if (doc.status === "ready" && Number(doc.pages) > 0) {
+            statusIcon = "✓";
+            statusColor = "var(--success)";
+          } else if (doc.status === "processing" || doc.status === "extracting" || doc.status === "embedding" || doc.status === "queued") {
             statusIcon = "⏳";
             statusColor = "var(--warning)";
-          } else if (doc.status === "failed") {
+          } else if (doc.status === "failed" || doc.status === "ready") {
             statusIcon = "⚠️";
             statusColor = "var(--danger)";
           }

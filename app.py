@@ -1534,7 +1534,55 @@ def prepare_chat_context(
             placeholders = ",".join("?" * len(selected_doc_ids))
             docs = [dict(r) for r in c.execute(f"SELECT * FROM documents WHERE id IN ({placeholders})", selected_doc_ids).fetchall()]
         else:
-            docs = [dict(r) for r in c.execute("SELECT * FROM documents WHERE status IN ('ready', 'partial')").fetchall()]
+            docs = [dict(r) for r in c.execute(
+                "SELECT * FROM documents WHERE status IN ('ready', 'partial', 'queued', 'processing', 'extracting', 'embedding')"
+            ).fetchall()]
+
+        chunk_counts: Dict[str, int] = {}
+        if docs:
+            placeholders = ",".join("?" * len(docs))
+            chunk_rows = c.execute(
+                f"SELECT doc_id, COUNT(*) AS chunk_count FROM chunks WHERE doc_id IN ({placeholders}) GROUP BY doc_id",
+                [d["id"] for d in docs],
+            ).fetchall()
+            chunk_counts = {row["doc_id"]: row["chunk_count"] for row in chunk_rows}
+
+    active_statuses = {"queued", "processing", "extracting", "embedding"}
+    active_docs = [d for d in docs if d["status"] in active_statuses]
+    if active_docs:
+        return {
+            "is_direct": True,
+            "answer": "Document is still processing, please wait...",
+            "sources": [],
+            "detected_language": intent_info["query_language"],
+            "response_language": intent_info["response_language"],
+            "intent": "document_processing",
+            "warnings": [],
+        }
+
+    failed_docs = [d for d in docs if d["status"] == "failed" and chunk_counts.get(d["id"], 0) == 0]
+    if failed_docs:
+        return {
+            "is_direct": True,
+            "answer": f"Document processing failed: {failed_docs[0]['message']}",
+            "sources": [],
+            "detected_language": intent_info["query_language"],
+            "response_language": intent_info["response_language"],
+            "intent": "document_processing_failed",
+            "warnings": [],
+        }
+
+    empty_docs = [d for d in docs if chunk_counts.get(d["id"], 0) == 0]
+    if empty_docs:
+        return {
+            "is_direct": True,
+            "answer": "Document is still processing, please wait...",
+            "sources": [],
+            "detected_language": intent_info["query_language"],
+            "response_language": intent_info["response_language"],
+            "intent": "document_processing",
+            "warnings": [],
+        }
 
     if not docs:
         if intent_info["is_greeting"]:
