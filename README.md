@@ -87,6 +87,13 @@ python app.py
 ```
 This will automatically launch `http://127.0.0.1:5000/` in your default browser!
 
+### Production Server (Linux)
+Gunicorn is installed on non-Windows platforms with `requirements.txt`. Run one worker because the PDF indexer and chat cancellation state are process-local:
+```sh
+gunicorn --bind "0.0.0.0:${PORT:-5000}" --workers 1 --threads 4 --timeout 120 app:app
+```
+Set `PORT` in the hosting environment as needed. Keep the `.env` file and API keys out of source control.
+
 ---
 
 ## 🧪 Acceptance Test Verification

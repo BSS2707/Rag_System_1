@@ -10,4 +10,4 @@ pytesseract>=0.3.10
 Pillow>=10.0.0
 groq
 ollama
-gunicorn
+gunicorn>=23.0.0; platform_system != "Windows"
