@@ -278,7 +278,12 @@ def test_document_ingestion_and_chat():
     # Upload offer letter
     with open(sample_offer, "rb") as f:
         r_up = client.post("/upload", data={"file": (f, "SmitPatelOfferLetter.pdf")})
-    run_test("Upload offer letter returns 202", r_up.status_code == 202)
+    run_test(
+        "Upload offer letter is processed synchronously",
+        r_up.status_code == 200
+        and r_up.get_json().get("status") == "ready"
+        and r_up.get_json().get("pages", 0) > 0,
+    )
     doc_data = r_up.get_json().get("document", {})
     doc_id = doc_data.get("id")
 

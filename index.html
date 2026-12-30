@@ -1024,6 +1024,7 @@
           documentsMap[doc.id] = doc;
           const item = document.createElement("div");
           item.className = "doc-item";
+          item.dataset.docId = doc.id;
 
           let statusIcon = "…";
           let statusColor = "var(--text-muted)";
@@ -1044,6 +1045,9 @@
               <div class="item-meta">
                 <span style="color:${statusColor}">${statusIcon} ${doc.status}</span> · ${doc.pages}p · ${(doc.size/1024).toFixed(0)}KB
               </div>
+              ${doc.status === "failed" && (doc.error || doc.message) ? `
+                <div class="item-error" style="color:var(--danger);font-size:11px">${escapeHtml(doc.error || doc.message)}</div>
+              ` : ''}
               ${doc.status === "processing" || doc.status === "embedding" || doc.status === "extracting" ? `
                 <div class="progress-bar-container">
                   <div class="progress-bar" style="width: ${doc.progress}%;"></div>
@@ -1074,6 +1078,20 @@
       const interval = setInterval(async () => {
         try {
           const res = await fetch(`/upload/status/${docId}`);
+          const item = document.querySelector(`.doc-item[data-doc-id="${docId}"]`);
+          if (res.status === 404) {
+            clearInterval(interval);
+            const meta = item && item.querySelector(".item-meta");
+            if (meta) {
+              meta.textContent = "Session expired — please re-upload";
+              meta.style.color = "var(--danger)";
+            }
+            return;
+          }
+          if (!res.ok) {
+            clearInterval(interval);
+            return;
+          }
           if (res.ok) {
             const data = await res.json();
             if (data.status === "ready" || data.status === "failed" || data.status === "partial") {

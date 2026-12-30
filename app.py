@@ -1203,6 +1203,63 @@ def extract_pdf_pages(doc_id: str, pdf_path: Path) -> Tuple[Optional[Dict[int, s
     return pages, ocr_count
 
 
+def process_pdf_upload(doc_id: str, pdf_path: Path) -> Dict[str, Any]:
+    """Extract and persist a newly uploaded PDF without waiting on remote embeddings."""
+    try:
+        update_doc(doc_id, status="processing", progress=1, pages=0, message="Extracting PDF text...")
+        pages, ocr_count = extract_pdf_pages(doc_id, pdf_path)
+        if pages is None:
+            raise RuntimeError("Document was removed while it was being processed.")
+
+        total_chars = sum(len(text) for text in pages.values())
+        if total_chars < MIN_TOTAL_CHARS:
+            raise ValueError("No readable text found in the PDF.")
+
+        chunk_records = []
+        chunk_index = 0
+        for page_number, page_text in pages.items():
+            for text_chunk in chunk_text(page_text, CHUNK_SIZE, CHUNK_OVERLAP):
+                chunk_records.append((doc_id, chunk_index, page_number, text_chunk))
+                chunk_index += 1
+        if not chunk_records:
+            raise ValueError("No searchable text chunks were extracted from the PDF.")
+
+        (TEXT_DIR / f"{doc_id}.txt").write_text(
+            "\n\n".join(f"=== Page {page_number} ===\n{text}" for page_number, text in pages.items()),
+            encoding="utf-8",
+        )
+        (TEXT_DIR / f"{doc_id}.json").write_text(
+            json.dumps({"pages": {str(page_number): text for page_number, text in pages.items()}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        with db() as conn:
+            conn.execute("DELETE FROM chunks WHERE doc_id=?", (doc_id,))
+            conn.executemany(
+                "INSERT INTO chunks (doc_id, idx, page, text) VALUES (?, ?, ?, ?)",
+                chunk_records,
+            )
+        invalidate_cache(doc_id)
+        update_doc(
+            doc_id,
+            pages=len(pages),
+            chars=total_chars,
+            chunks=len(chunk_records),
+            ocr_pages=ocr_count,
+            embedded=0,
+            status="ready",
+            progress=100,
+            message="Ready (keyword search)",
+        )
+        return get_doc(doc_id) or {}
+    except Exception as exc:
+        print(f"Synchronous PDF processing failed for {doc_id}:\n{traceback.format_exc()}", file=sys.stdout, flush=True)
+        update_doc(doc_id, status="failed", progress=100, message=f"PDF processing failed: {str(exc)[:180]}")
+        raise
+    finally:
+        pdf_path.unlink(missing_ok=True)
+
+
 def index_document(doc_id: str, embed_only: bool = False) -> None:
     doc = get_doc(doc_id)
     if not doc:
@@ -1426,17 +1483,19 @@ def hybrid_search(
     target_entity: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     warnings: List[str] = []
+    doc_indexes = {d["id"]: load_doc_index(d["id"]) for d in docs}
     q_vecs = None
-    try:
-        q_vecs = embed_texts(queries)
-    except OllamaError as e:
-        warnings.append(f"Semantic search degraded: {e.message}")
+    if any(entry["vecs"] is not None for entry in doc_indexes.values()):
+        try:
+            q_vecs = embed_texts(queries)
+        except OllamaError as e:
+            warnings.append(f"Semantic search degraded: {e.message}")
 
     all_q_tokens = sorted({t for q in queries for t in tokenize(q)})
     candidates = []
 
     for d in docs:
-        entry = load_doc_index(d["id"])
+        entry = doc_indexes[d["id"]]
         chunks = entry["chunks"]
         if not chunks:
             continue
@@ -1585,39 +1644,14 @@ def prepare_chat_context(
         }
 
     if not docs:
-        if intent_info["is_greeting"]:
-            greeting_resp = (
-                "Hello! Good morning! Please upload a PDF to start chatting with your documents, or ask me any general question or math problem directly."
-                if "gm" in message.lower()
-                else "Hello! Please upload a PDF document so I can answer questions from it, or ask me any question directly."
-            )
-            return {
-                "is_direct": True,
-                "answer": greeting_resp,
-                "sources": [],
-                "detected_language": intent_info["query_language"],
-                "response_language": intent_info["response_language"],
-                "intent": intent_info["intent"],
-                "warnings": ["No documents uploaded yet."],
-            }
-        # If no documents are uploaded, answer general questions or math directly instead of blocking the user
-        direct_gk_prompt = (
-            f"USER QUESTION: {message}\n"
-            f"OUTPUT INSTRUCTION: Respond in natural {intent_info['response_language']}. "
-            f"Answer the user's question clearly, informatively, and thoroughly (including definitions, acronyms, math solutions, or explanations)."
-        )
         return {
-            "is_direct": False,
-            "messages_payload": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": direct_gk_prompt},
-            ],
+            "is_direct": True,
+            "answer": "No document is ready yet — please upload a PDF first.",
             "sources": [],
             "detected_language": intent_info["query_language"],
             "response_language": intent_info["response_language"],
             "intent": intent_info["intent"],
             "warnings": ["No documents uploaded yet."],
-            "tip_suffix": "\n\n*(💡 Tip: No PDF is currently uploaded. You can upload any PDF on the left to ask questions directly about your documents!)*",
         }
 
     # 3. Check for corrupted / unreadable documents and targeted entity
@@ -1779,6 +1813,7 @@ def prepare_chat_context(
         primary_names = ", ".join(d["filename"] for d in docs[:3])
 
         doc_matches = []
+        doc_excerpts = []
         for d in docs:
             txt_path = TEXT_DIR / f"{d['id']}.txt"
             if txt_path.exists():
@@ -1786,8 +1821,16 @@ def prepare_chat_context(
                     txt = txt_path.read_text(encoding="utf-8")
                     if re.search(r"\b" + re.escape(term) + r"\b", txt, re.I):
                         doc_matches.append(d["filename"])
+                        doc_excerpts.append(f"[Document: {d['filename']}]\n{txt[:3500]}")
                 except Exception:
                     pass
+
+        if not doc_excerpts and retrieved:
+            doc_excerpts = [
+                f"[Document: {item['doc']['filename']}, Page {item['chunk']['page']}]\n{item['chunk']['text']}"
+                for item in retrieved[:3]
+            ]
+        excerpt_context = "\n\n".join(doc_excerpts)
 
         doc_note = (
             f"The term '{term}' is also referenced in: {', '.join(doc_matches)}."
@@ -1798,7 +1841,9 @@ def prepare_chat_context(
         gk_prompt = (
             f"USER QUESTION: {message}\n"
             f"DOCUMENT CONTEXT: {doc_note}\n\n"
-            f"TASK: Provide a comprehensive, accurate, and clearly structured answer to this General Knowledge / definition question.\n\n"
+            f"DOCUMENT EXCERPTS:\n{excerpt_context or 'No matching document excerpts were retrieved.'}\n\n"
+            f"TASK: Answer using relevant document excerpts when they address the question, and use general knowledge only for additional explanation. "
+            f"Provide a comprehensive, accurate, and clearly structured answer in {intent_info['response_language']}.\n\n"
             f"FORMAT IN MARKDOWN:\n"
             f"Explain all common meanings, full forms, or concepts of the term (for example, if asked about 'PM': Prime Minister, Project Manager / Product Manager, Post Meridiem (time), Private Message, Particulate Matter, etc.) in natural {intent_info['response_language']}.\n\n"
             f"Conclude with this note:\n"
@@ -2471,31 +2516,40 @@ def upload_pdf():
             with db() as c:
                 row = c.execute("SELECT * FROM documents WHERE sha256=?", (digest,)).fetchone()
             if row:
-                tmp.unlink(missing_ok=True)
                 d = dict(row)
-                if d["status"] == "failed":
-                    enqueue_index_job(d["id"])
-                    d = get_doc(d["id"])
+                existing_chunks = int(d.get("chunks") or 0)
+                if d["status"] != "ready" or existing_chunks == 0:
+                    try:
+                        d = process_pdf_upload(d["id"], tmp)
+                    except Exception:
+                        d = get_doc(d["id"]) or d
                 results.append({**serialize_doc(d), "duplicate": True})
                 continue
 
             doc_id = uuid.uuid4().hex
             stored_name = f"{doc_id}.pdf"
-            os.replace(str(tmp), str(UPLOAD_DIR / stored_name))
 
             with db() as c:
                 c.execute(
                     "INSERT INTO documents (id, filename, stored_name, sha256, size, status, progress, message, created_at) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (doc_id, filename, stored_name, digest, size, "queued", 0, "Queued for indexing...", now_utc()),
+                    (doc_id, filename, stored_name, digest, size, "processing", 1, "Processing PDF...", now_utc()),
                 )
 
-            enqueue_index_job(doc_id)
-            results.append({**serialize_doc(get_doc(doc_id)), "duplicate": False})
+            try:
+                processed = process_pdf_upload(doc_id, tmp)
+            except Exception:
+                processed = get_doc(doc_id) or {}
+            results.append({**serialize_doc(processed), "duplicate": False})
         finally:
             tmp.unlink(missing_ok=True)
 
-    return jsonify({"documents": results, "document": results[0]}), 202
+    response = {"documents": results, "document": results[0]}
+    response.update({key: results[0].get(key) for key in ("status", "filename", "pages")})
+    if results[0].get("status") != "ready":
+        response["error"] = results[0].get("error") or results[0].get("message")
+    response_status = 200 if all(result.get("status") == "ready" for result in results) else 422
+    return jsonify(response), response_status
 
 
 @app.get("/upload/status/<doc_identifier>")
